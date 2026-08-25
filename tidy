@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# tidy v0.2 — retrouve et supprime la camelote de build, sans risque.
+#   tidy [options] [chemins…]          liste (aucune suppression)
+#   tidy clean [options] [chemins…]    supprime réellement
+set -euo pipefail
+
+usage() {
+  cat <<FIN
+tidy — la camelote de build (node_modules, caches, logs…) en ligne de mire.
+
+Usage : tidy [options] [chemin…]
+        tidy clean [options] [chemin…]
+
+Options :
+  -o, --older-than JOURS   ne considérer que le junk plus vieux que J jours
+  -q, --quiet              résumé seul, sans détail par élément
+  -h, --help               cette aide
+
+Par défaut : chemin courant, simple liste. « clean » supprime pour de bon.
+Liste blanche : ~/.config/tidy/protect (un chemin préfixe par ligne).
+Exemples :
+  tidy ~/projets            ce qui traîne dans vos projets
+  tidy -o 30 clean ~/dev    nettoyer seulement ce qui dort depuis 30 jours
+FIN
+}
+
+MODE=list
+declare -a PATHS=()
+MIN_DAYS=0
+QUIET=0
+
+while (($#)); do
+  case "$1" in
+    clean) MODE=clean ;;
+    -q|--quiet) QUIET=1 ;;
+    -o|--older-than)
+      [[ $# -ge 2 ]] || { echo "— $1 exige un nombre de jours" >&2; exit 2; }
+      MIN_DAYS=$2; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; while (($#)); do PATHS+=("$1"); shift; done; break ;;
+    -*) usage >&2; echo "option inconnue : $1" >&2; exit 2 ;;
+    *) PATHS+=("$1") ;;
+  esac
+  shift
+done
+((${#PATHS[@]})) || PATHS=("$PWD")
+for p in "${PATHS[@]}"; do
+  [[ -e $p ]] || { echo "introuvable : $p" >&2; exit 1; }
+done
+
+# Liste blanche de protection
+PROTECT=()
+PROTECT_FILE="${TIDY_PROTECT:-$HOME/.config/tidy/protect}"
+if [[ -f $PROTECT_FILE ]]; then
+  mapfile -t PROTECT < <(grep -vE '^[[:space:]]*(#|$)' "$PROTECT_FILE")
+fi
+protected() {
+  local p="$1" pat
+  for pat in "${PROTECT[@]}"; do
+    [[ "$p" == "$pat" || "$p" == "$pat"/* ]] && return 0
+  done
+  return 1
+}
+
+junk=(-name node_modules -o -name __pycache__ -o -name .venv -o -name venv
+      -o -name dist -o -name build -o -name .cache -o -name .pytest_cache
+      -o -name .mypy_cache -o -name .ruff_cache -o -name .next -o -name target
+      -o -name '*.log' -o -name .DS_Store -o -name Thumbs.db)
+
+fmt() { numfmt --to=iec --suffix=B "$(( $1 * 1024 ))" 2>/dev/null \
+        || printf '%s Ko' "$1"; }
+age_days() { echo $(( ( $(date +%s) - $(stat -c %Y "$1") ) / 86400 )); }
+
+total=0 n=0 skipped=0
+while IFS=$'\t' read -r k p; do
+  [[ -e $p ]] || continue
+  if protected "$p"; then skipped=$((skipped+1)); continue; fi
+  d=$(age_days "$p")
+  (( MIN_DAYS > 0 && d < MIN_DAYS )) && continue
+  if (( ! QUIET )); then
+    printf '%5sj %9s  %s\n' "$d" "$(fmt "$k")" "${p#./}"
+  fi
+  total=$(( total + k )); n=$(( n + 1 ))
+  if [[ $MODE == clean ]]; then rm -rf -- "$p"; fi
+done < <(find "${PATHS[@]}" \( "${junk[@]}" \) -prune -print0 2>/dev/null \
+         | xargs -0 -r du -sk 2>/dev/null | sort -t$'\t' -k2 -rn)
+
+verb="récupérables"
+[[ $MODE == clean ]] && verb="libérés"
+msg="→ ${n} élément(s), $(fmt "$total") ${verb}."
+(( skipped )) && msg+=" (${skipped} protégé(s) ignoré(s))"
+(( MIN_DAYS > 0 )) && msg+=" [seuil : >${MIN_DAYS} j]"
+echo "$msg"
+[[ $MODE != clean && $n -gt 0 && ! $QUIET ]] && echo "Lance « tidy clean » quand tu es sûr."
+exit 0
